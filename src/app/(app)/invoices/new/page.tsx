@@ -9,6 +9,7 @@ import BillAttachments from "@/components/BillAttachments";
 import PageHeader from "@/components/PageHeader";
 import Modal from "@/components/Modal";
 import ItemPicker from "@/components/ItemPicker";
+import { enteredRateOf, type EstimateDto } from "@/components/EstimateForm";
 
 type Party = { id: string; name: string; type: string; phone?: string | null; email?: string | null };
 type Category = { id: string; name: string; parentId?: string | null };
@@ -56,6 +57,9 @@ export default function NewInvoicePage() {
   // recorded with it takes the same moment so the cash book stays true.
   const [invoiceAt, setInvoiceAt] = useState(() => toLocalInput(new Date()));
   const [estimateNo, setEstimateNo] = useState("");
+  // Set when this bill is being raised from a saved estimate (?fromEstimate=…):
+  // the form is pre-filled from it and saving marks the estimate invoiced.
+  const [fromEstimate, setFromEstimate] = useState<EstimateDto | null>(null);
   const [discount, setDiscount] = useState(0);
   const [notes, setNotes] = useState("");
   // Uploaded bill document (supplier purchase bill).
@@ -224,6 +228,38 @@ export default function NewInvoicePage() {
       .catch(() => {});
   }, []);
 
+  // Convert an estimate: pre-fill customer, products, rates and discount.
+  useEffect(() => {
+    const estId = new URLSearchParams(window.location.search).get("fromEstimate");
+    if (!estId) return;
+    api<{ estimate: EstimateDto }>(`/api/estimates/${estId}`)
+      .then(({ estimate }) => {
+        if (estimate.status === "CONVERTED") {
+          setError(
+            `${estimate.estimateNumber} is already invoiced as ${estimate.invoiceNumber ?? "a bill"}.`
+          );
+          return;
+        }
+        setFromEstimate(estimate);
+        setType("SALE");
+        setPartyId(estimate.partyId);
+        setEstimateNo(estimate.estimateNumber);
+        setTaxInclusive(estimate.taxInclusive);
+        setDiscount(Number(estimate.discount) || 0);
+        setNotes(estimate.notes ?? "");
+        setLines(
+          estimate.items.map((l) => ({
+            itemId: l.itemId ?? "",
+            description: l.description,
+            quantity: Number(l.quantity),
+            rate: enteredRateOf(l, estimate.taxInclusive),
+            taxRate: Number(l.taxRate),
+          }))
+        );
+      })
+      .catch(() => setError("Could not load the estimate to convert."));
+  }, []);
+
   function updateLine(i: number, patch: Partial<Line>) {
     setLines((prev) => prev.map((l, idx) => (idx === i ? { ...l, ...patch } : l)));
   }
@@ -335,6 +371,7 @@ export default function NewInvoicePage() {
           dueDate: dueDate || undefined,
           notes: notes || undefined,
           estimateNo: estimateNo.trim() || undefined,
+          estimateId: fromEstimate?.id,
           attachmentUrl: attachmentUrls[0] || undefined,
           attachmentUrl2: attachmentUrls[1] || undefined,
           attachmentUrl3: attachmentUrls[2] || undefined,
@@ -386,6 +423,13 @@ export default function NewInvoicePage() {
     <div>
       <PageHeader title="New Invoice" />
       <form onSubmit={save} className="space-y-6">
+        {fromEstimate && (
+          <div className="rounded-lg bg-green-50 px-3 py-2 text-sm text-green-800">
+            Converting estimate <b>{fromEstimate.estimateNumber}</b> for{" "}
+            <b>{fromEstimate.party?.name}</b>. Check the products and rates, then save — the bill
+            gets the next invoice number and stock is reduced now.
+          </div>
+        )}
         {error && (
           <div className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</div>
         )}
