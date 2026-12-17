@@ -9,7 +9,12 @@ import BillAttachments from "@/components/BillAttachments";
 import PageHeader from "@/components/PageHeader";
 import Modal from "@/components/Modal";
 import ItemPicker from "@/components/ItemPicker";
-import { enteredRateOf, type EstimateDto } from "@/components/EstimateForm";
+import {
+  enteredRateOf,
+  stockIssueLabel,
+  stockIssueOf,
+  type EstimateDto,
+} from "@/components/EstimateForm";
 
 type Party = { id: string; name: string; type: string; phone?: string | null; email?: string | null };
 type Category = { id: string; name: string; parentId?: string | null };
@@ -158,8 +163,10 @@ export default function NewInvoicePage() {
 
   function openNewProduct(i: number) {
     setNewProductLine(i);
+    // A hand-typed line (e.g. from an estimate) gives the new product its name.
+    const typed = lines[i] && !lines[i].itemId ? lines[i].description.trim() : "";
     setNewProduct({
-      name: "",
+      name: typed,
       unit: "PCS",
       salePrice: "",
       purchasePrice: "",
@@ -199,11 +206,18 @@ export default function NewInvoicePage() {
       // Add to the product list and drop it straight into the line that asked.
       setItems((prev) => [created, ...prev]);
       if (newProductLine != null) {
+        const prev = lines[newProductLine];
+        // Keep a rate already quoted on an estimate line instead of the list price.
+        const keepRate = !!fromEstimate && prev && !prev.itemId && prev.rate > 0;
         updateLine(newProductLine, {
           itemId: created.id,
           description: created.name,
-          rate: Number(type === "SALE" ? created.salePrice : created.purchasePrice),
-          taxRate: Number(created.taxRate),
+          ...(keepRate
+            ? {}
+            : {
+                rate: Number(type === "SALE" ? created.salePrice : created.purchasePrice),
+                taxRate: Number(created.taxRate),
+              }),
         });
       }
       setNewProductLine(null);
@@ -297,6 +311,19 @@ export default function NewInvoicePage() {
     return Number(it.stockQty);
   }
 
+  // When converting an estimate, flag the products that are not in stock:
+  // out of stock / short (must be stocked or reduced before saving) and lines
+  // typed by hand that aren't in the stock list (billed, but no stock moves).
+  const stockIssues = lines.map((l) =>
+    fromEstimate && type === "SALE" ? stockIssueOf(l, stockFor(l.itemId)) : null
+  );
+  const blockingIssues = lines
+    .map((l, i) => ({ l, issue: stockIssues[i] }))
+    .filter((x) => x.issue && x.issue.kind !== "custom");
+  const customIssues = lines
+    .map((l, i) => ({ l, issue: stockIssues[i] }))
+    .filter((x) => x.issue?.kind === "custom");
+
   // Ex-GST (taxable) rate/amount for a line. When tax-inclusive, the entered
   // rate is divided back out; otherwise it's used as-is.
   const netRate = (l: Line) => round2(l.rate / (taxInclusive ? 1 + l.taxRate / 100 : 1));
@@ -349,7 +376,11 @@ export default function NewInvoicePage() {
     for (const l of validLines) {
       const max = stockFor(l.itemId);
       if (max !== null && l.quantity > max) {
-        return setError(`Not enough stock for "${l.description}" — only ${max} available.`);
+        return setError(
+          max <= 0
+            ? `"${l.description}" is out of stock — add stock (purchase / stock in) or remove the line.`
+            : `Not enough stock for "${l.description}" — only ${max} available.`
+        );
       }
     }
     if (payStatus === "PARTIAL" && !splitPay && (paidNow <= 0 || paidNow > total)) {
@@ -428,6 +459,37 @@ export default function NewInvoicePage() {
             Converting estimate <b>{fromEstimate.estimateNumber}</b> for{" "}
             <b>{fromEstimate.party?.name}</b>. Check the products and rates, then save — the bill
             gets the next invoice number and stock is reduced now.
+          </div>
+        )}
+        {fromEstimate && blockingIssues.length > 0 && (
+          <div className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-800 ring-1 ring-red-200">
+            <p className="font-semibold">
+              ⚠ {blockingIssues.length} product{blockingIssues.length > 1 ? "s are" : " is"} not in
+              stock:
+            </p>
+            <ul className="mt-1 list-disc pl-5">
+              {blockingIssues.map(({ l, issue }, k) => (
+                <li key={k}>
+                  <b>{l.description}</b> — {stockIssueLabel(issue!)}
+                </li>
+              ))}
+            </ul>
+            <p className="mt-1 text-xs">
+              Add stock (purchase / stock in), reduce the quantity or remove the line before saving
+              the invoice.
+            </p>
+          </div>
+        )}
+        {fromEstimate && customIssues.length > 0 && (
+          <div className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800 ring-1 ring-amber-200">
+            <p className="font-semibold">
+              ⚠ {customIssues.length} product{customIssues.length > 1 ? "s are" : " is"} not in your
+              stock list: {customIssues.map(({ l }) => l.description).join(", ")}
+            </p>
+            <p className="mt-1 text-xs">
+              They can be billed as typed, but no stock is reduced. Use <b>+ New product</b> on the
+              line to add one to your product list first.
+            </p>
           </div>
         )}
         {error && (
@@ -527,7 +589,16 @@ export default function NewInvoicePage() {
               </thead>
               <tbody className="divide-y divide-gray-100">
                 {lines.map((l, i) => (
-                  <tr key={i}>
+                  <tr
+                    key={i}
+                    className={
+                      stockIssues[i]?.kind === "custom"
+                        ? "bg-amber-50"
+                        : stockIssues[i]
+                        ? "bg-red-50"
+                        : undefined
+                    }
+                  >
                     <td className="table-td">
                       <div className="mb-1 flex items-start gap-2">
                         <div className="flex-1">
@@ -561,6 +632,17 @@ export default function NewInvoicePage() {
                         value={l.description}
                         onChange={(e) => updateLine(i, { description: e.target.value })}
                       />
+                      {stockIssues[i] && (
+                        <span
+                          className={`mt-1 inline-block rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                            stockIssues[i]!.kind === "custom"
+                              ? "bg-amber-100 text-amber-800"
+                              : "bg-red-100 text-red-700"
+                          }`}
+                        >
+                          ⚠ {stockIssueLabel(stockIssues[i]!)}
+                        </span>
+                      )}
                       {type === "SALE" &&
                         l.itemId &&
                         (() => {
