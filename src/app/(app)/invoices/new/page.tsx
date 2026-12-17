@@ -320,6 +320,77 @@ export default function NewInvoicePage() {
   const blockingIssues = lines
     .map((l, i) => ({ l, issue: stockIssues[i] }))
     .filter((x) => x.issue && x.issue.kind !== "custom");
+  const hasBlocking = blockingIssues.length > 0;
+
+  // Re-read live stock so a red line clears by itself once stock is added —
+  // here (Add stock), in another tab (purchase bill / Stock page) or by
+  // anyone else in the shop.
+  async function reloadItems() {
+    try {
+      const r = await api<{ items: Item[] }>("/api/items");
+      setItems(r.items);
+    } catch {
+      /* keep the list we have */
+    }
+  }
+  useEffect(() => {
+    if (!hasBlocking) return;
+    const onFocus = () => {
+      if (document.visibilityState === "visible") reloadItems();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onFocus);
+    const t = setInterval(onFocus, 10000);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onFocus);
+      clearInterval(t);
+    };
+  }, [hasBlocking]);
+
+  // Quick stock-in for a red line, straight from the invoice.
+  const [stockInLine, setStockInLine] = useState<number | null>(null);
+  const [stockInQty, setStockInQty] = useState(0);
+  const [stockInBusy, setStockInBusy] = useState(false);
+  const [stockInError, setStockInError] = useState("");
+  function openStockIn(i: number) {
+    const issue = stockIssues[i];
+    const need =
+      issue?.kind === "short" ? issue.short : issue?.kind === "out" ? lines[i].quantity - issue.stock : 1;
+    setStockInLine(i);
+    setStockInQty(round2(Math.max(need, 1)));
+    setStockInError("");
+  }
+  async function submitStockIn(i: number) {
+    const l = lines[i];
+    if (!l?.itemId || !(stockInQty > 0)) return;
+    setStockInBusy(true);
+    setStockInError("");
+    try {
+      await api("/api/stock/adjust", {
+        method: "POST",
+        body: {
+          itemId: l.itemId,
+          type: "IN",
+          quantity: Number(stockInQty),
+          reason: fromEstimate ? `Stock in for ${fromEstimate.estimateNumber}` : "Stock in",
+        },
+      });
+      await reloadItems();
+      setStockInLine(null);
+    } catch (err) {
+      setStockInError(
+        err instanceof ApiError
+          ? err.status === 403
+            ? "Only the owner / manager can add stock."
+            : err.message
+          : "Could not add stock"
+      );
+    } finally {
+      setStockInBusy(false);
+    }
+  }
+
   const customIssues = lines
     .map((l, i) => ({ l, issue: stockIssues[i] }))
     .filter((x) => x.issue?.kind === "custom");
@@ -475,8 +546,8 @@ export default function NewInvoicePage() {
               ))}
             </ul>
             <p className="mt-1 text-xs">
-              Add stock (purchase / stock in), reduce the quantity or remove the line before saving
-              the invoice.
+              Use <b>Add stock</b> on the line (or a purchase bill / the Stock page), reduce the
+              quantity or remove the line. The highlight clears by itself once stock is in.
             </p>
           </div>
         )}
@@ -642,6 +713,47 @@ export default function NewInvoicePage() {
                         >
                           ⚠ {stockIssueLabel(stockIssues[i]!)}
                         </span>
+                      )}
+                      {stockIssues[i] && stockIssues[i]!.kind !== "custom" && (
+                        stockInLine === i ? (
+                          <div className="mt-1 flex flex-wrap items-center gap-2 rounded-lg border border-red-200 bg-white p-2">
+                            <span className="text-xs text-gray-600">Add to stock:</span>
+                            <input
+                              type="number"
+                              step="0.001"
+                              min={0}
+                              className="input w-24 text-right"
+                              value={stockInQty}
+                              onChange={(e) => setStockInQty(Number(e.target.value))}
+                            />
+                            <button
+                              type="button"
+                              className="btn-primary px-3 py-1 text-xs"
+                              disabled={stockInBusy || !(stockInQty > 0)}
+                              onClick={() => submitStockIn(i)}
+                            >
+                              {stockInBusy ? "Adding…" : "Add"}
+                            </button>
+                            <button
+                              type="button"
+                              className="text-xs text-gray-500 hover:underline"
+                              onClick={() => setStockInLine(null)}
+                            >
+                              Cancel
+                            </button>
+                            {stockInError && (
+                              <span className="w-full text-xs text-red-600">{stockInError}</span>
+                            )}
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => openStockIn(i)}
+                            className="ml-2 text-xs font-semibold text-brand hover:underline"
+                          >
+                            + Add stock
+                          </button>
+                        )
                       )}
                       {type === "SALE" &&
                         l.itemId &&
