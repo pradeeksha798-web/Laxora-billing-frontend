@@ -9,7 +9,12 @@ import BillAttachments from "@/components/BillAttachments";
 import PageHeader from "@/components/PageHeader";
 import Modal from "@/components/Modal";
 import ItemPicker from "@/components/ItemPicker";
-import { enteredRateOf, type EstimateDto } from "@/components/EstimateForm";
+import {
+  enteredRateOf,
+  stockIssueLabel,
+  stockIssueOf,
+  type EstimateDto,
+} from "@/components/EstimateForm";
 
 type Party = { id: string; name: string; type: string; phone?: string | null; email?: string | null };
 type Category = { id: string; name: string; parentId?: string | null };
@@ -158,8 +163,10 @@ export default function NewInvoicePage() {
 
   function openNewProduct(i: number) {
     setNewProductLine(i);
+    // A hand-typed line (e.g. from an estimate) gives the new product its name.
+    const typed = lines[i] && !lines[i].itemId ? lines[i].description.trim() : "";
     setNewProduct({
-      name: "",
+      name: typed,
       unit: "PCS",
       salePrice: "",
       purchasePrice: "",
@@ -199,11 +206,18 @@ export default function NewInvoicePage() {
       // Add to the product list and drop it straight into the line that asked.
       setItems((prev) => [created, ...prev]);
       if (newProductLine != null) {
+        const prev = lines[newProductLine];
+        // Keep a rate already quoted on an estimate line instead of the list price.
+        const keepRate = !!fromEstimate && prev && !prev.itemId && prev.rate > 0;
         updateLine(newProductLine, {
           itemId: created.id,
           description: created.name,
-          rate: Number(type === "SALE" ? created.salePrice : created.purchasePrice),
-          taxRate: Number(created.taxRate),
+          ...(keepRate
+            ? {}
+            : {
+                rate: Number(type === "SALE" ? created.salePrice : created.purchasePrice),
+                taxRate: Number(created.taxRate),
+              }),
         });
       }
       setNewProductLine(null);
@@ -297,6 +311,90 @@ export default function NewInvoicePage() {
     return Number(it.stockQty);
   }
 
+  // When converting an estimate, flag the products that are not in stock:
+  // out of stock / short (must be stocked or reduced before saving) and lines
+  // typed by hand that aren't in the stock list (billed, but no stock moves).
+  const stockIssues = lines.map((l) =>
+    fromEstimate && type === "SALE" ? stockIssueOf(l, stockFor(l.itemId)) : null
+  );
+  const blockingIssues = lines
+    .map((l, i) => ({ l, issue: stockIssues[i] }))
+    .filter((x) => x.issue && x.issue.kind !== "custom");
+  const hasBlocking = blockingIssues.length > 0;
+
+  // Re-read live stock so a red line clears by itself once stock is added —
+  // here (Add stock), in another tab (purchase bill / Stock page) or by
+  // anyone else in the shop.
+  async function reloadItems() {
+    try {
+      const r = await api<{ items: Item[] }>("/api/items");
+      setItems(r.items);
+    } catch {
+      /* keep the list we have */
+    }
+  }
+  useEffect(() => {
+    if (!hasBlocking) return;
+    const onFocus = () => {
+      if (document.visibilityState === "visible") reloadItems();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onFocus);
+    const t = setInterval(onFocus, 10000);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onFocus);
+      clearInterval(t);
+    };
+  }, [hasBlocking]);
+
+  // Quick stock-in for a red line, straight from the invoice.
+  const [stockInLine, setStockInLine] = useState<number | null>(null);
+  const [stockInQty, setStockInQty] = useState(0);
+  const [stockInBusy, setStockInBusy] = useState(false);
+  const [stockInError, setStockInError] = useState("");
+  function openStockIn(i: number) {
+    const issue = stockIssues[i];
+    const need =
+      issue?.kind === "short" ? issue.short : issue?.kind === "out" ? lines[i].quantity - issue.stock : 1;
+    setStockInLine(i);
+    setStockInQty(round2(Math.max(need, 1)));
+    setStockInError("");
+  }
+  async function submitStockIn(i: number) {
+    const l = lines[i];
+    if (!l?.itemId || !(stockInQty > 0)) return;
+    setStockInBusy(true);
+    setStockInError("");
+    try {
+      await api("/api/stock/adjust", {
+        method: "POST",
+        body: {
+          itemId: l.itemId,
+          type: "IN",
+          quantity: Number(stockInQty),
+          reason: fromEstimate ? `Stock in for ${fromEstimate.estimateNumber}` : "Stock in",
+        },
+      });
+      await reloadItems();
+      setStockInLine(null);
+    } catch (err) {
+      setStockInError(
+        err instanceof ApiError
+          ? err.status === 403
+            ? "Only the owner / manager can add stock."
+            : err.message
+          : "Could not add stock"
+      );
+    } finally {
+      setStockInBusy(false);
+    }
+  }
+
+  const customIssues = lines
+    .map((l, i) => ({ l, issue: stockIssues[i] }))
+    .filter((x) => x.issue?.kind === "custom");
+
   // Ex-GST (taxable) rate/amount for a line. When tax-inclusive, the entered
   // rate is divided back out; otherwise it's used as-is.
   const netRate = (l: Line) => round2(l.rate / (taxInclusive ? 1 + l.taxRate / 100 : 1));
@@ -349,7 +447,11 @@ export default function NewInvoicePage() {
     for (const l of validLines) {
       const max = stockFor(l.itemId);
       if (max !== null && l.quantity > max) {
-        return setError(`Not enough stock for "${l.description}" — only ${max} available.`);
+        return setError(
+          max <= 0
+            ? `"${l.description}" is out of stock — add stock (purchase / stock in) or remove the line.`
+            : `Not enough stock for "${l.description}" — only ${max} available.`
+        );
       }
     }
     if (payStatus === "PARTIAL" && !splitPay && (paidNow <= 0 || paidNow > total)) {
@@ -428,6 +530,37 @@ export default function NewInvoicePage() {
             Converting estimate <b>{fromEstimate.estimateNumber}</b> for{" "}
             <b>{fromEstimate.party?.name}</b>. Check the products and rates, then save — the bill
             gets the next invoice number and stock is reduced now.
+          </div>
+        )}
+        {fromEstimate && blockingIssues.length > 0 && (
+          <div className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-800 ring-1 ring-red-200">
+            <p className="font-semibold">
+              ⚠ {blockingIssues.length} product{blockingIssues.length > 1 ? "s are" : " is"} not in
+              stock:
+            </p>
+            <ul className="mt-1 list-disc pl-5">
+              {blockingIssues.map(({ l, issue }, k) => (
+                <li key={k}>
+                  <b>{l.description}</b> — {stockIssueLabel(issue!)}
+                </li>
+              ))}
+            </ul>
+            <p className="mt-1 text-xs">
+              Use <b>Add stock</b> on the line (or a purchase bill / the Stock page), reduce the
+              quantity or remove the line. The highlight clears by itself once stock is in.
+            </p>
+          </div>
+        )}
+        {fromEstimate && customIssues.length > 0 && (
+          <div className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800 ring-1 ring-amber-200">
+            <p className="font-semibold">
+              ⚠ {customIssues.length} product{customIssues.length > 1 ? "s are" : " is"} not in your
+              stock list: {customIssues.map(({ l }) => l.description).join(", ")}
+            </p>
+            <p className="mt-1 text-xs">
+              They can be billed as typed, but no stock is reduced. Use <b>+ New product</b> on the
+              line to add one to your product list first.
+            </p>
           </div>
         )}
         {error && (
@@ -527,7 +660,16 @@ export default function NewInvoicePage() {
               </thead>
               <tbody className="divide-y divide-gray-100">
                 {lines.map((l, i) => (
-                  <tr key={i}>
+                  <tr
+                    key={i}
+                    className={
+                      stockIssues[i]?.kind === "custom"
+                        ? "bg-amber-50"
+                        : stockIssues[i]
+                        ? "bg-red-50"
+                        : undefined
+                    }
+                  >
                     <td className="table-td">
                       <div className="mb-1 flex items-start gap-2">
                         <div className="flex-1">
@@ -561,6 +703,58 @@ export default function NewInvoicePage() {
                         value={l.description}
                         onChange={(e) => updateLine(i, { description: e.target.value })}
                       />
+                      {stockIssues[i] && (
+                        <span
+                          className={`mt-1 inline-block rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                            stockIssues[i]!.kind === "custom"
+                              ? "bg-amber-100 text-amber-800"
+                              : "bg-red-100 text-red-700"
+                          }`}
+                        >
+                          ⚠ {stockIssueLabel(stockIssues[i]!)}
+                        </span>
+                      )}
+                      {stockIssues[i] && stockIssues[i]!.kind !== "custom" && (
+                        stockInLine === i ? (
+                          <div className="mt-1 flex flex-wrap items-center gap-2 rounded-lg border border-red-200 bg-white p-2">
+                            <span className="text-xs text-gray-600">Add to stock:</span>
+                            <input
+                              type="number"
+                              step="0.001"
+                              min={0}
+                              className="input w-24 text-right"
+                              value={stockInQty}
+                              onChange={(e) => setStockInQty(Number(e.target.value))}
+                            />
+                            <button
+                              type="button"
+                              className="btn-primary px-3 py-1 text-xs"
+                              disabled={stockInBusy || !(stockInQty > 0)}
+                              onClick={() => submitStockIn(i)}
+                            >
+                              {stockInBusy ? "Adding…" : "Add"}
+                            </button>
+                            <button
+                              type="button"
+                              className="text-xs text-gray-500 hover:underline"
+                              onClick={() => setStockInLine(null)}
+                            >
+                              Cancel
+                            </button>
+                            {stockInError && (
+                              <span className="w-full text-xs text-red-600">{stockInError}</span>
+                            )}
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => openStockIn(i)}
+                            className="ml-2 text-xs font-semibold text-brand hover:underline"
+                          >
+                            + Add stock
+                          </button>
+                        )
+                      )}
                       {type === "SALE" &&
                         l.itemId &&
                         (() => {

@@ -68,8 +68,38 @@ export function enteredRateOf(l: EstimateLineDto, taxInclusive: boolean): number
   return taxInclusive ? round2(Number(l.rate) * (1 + Number(l.taxRate) / 100)) : Number(l.rate);
 }
 
+// Stock situation of one estimate / invoice line, used to flag products that
+// can't be billed straight away:
+//   "out"    – a stocked product with nothing on hand
+//   "short"  – a stocked product with less on hand than quoted
+//   "custom" – typed in by hand, not a product in the stock list at all
+// null when the line is fine (in stock, a service, or empty).
+export type StockIssue =
+  | { kind: "out"; stock: number }
+  | { kind: "short"; stock: number; short: number }
+  | { kind: "custom" };
+
+export function stockIssueOf(
+  line: { itemId: string; description: string; quantity: number },
+  stock: number | null
+): StockIssue | null {
+  if (!line.itemId) return line.description.trim() ? { kind: "custom" } : null;
+  if (stock === null) return null;
+  if (stock <= 0) return { kind: "out", stock };
+  if (line.quantity > stock) return { kind: "short", stock, short: round2(line.quantity - stock) };
+  return null;
+}
+
+export function stockIssueLabel(issue: StockIssue): string {
+  if (issue.kind === "custom") return "Not in stock list";
+  if (issue.kind === "out") return "Out of stock";
+  return `Short by ${issue.short} (only ${issue.stock} in stock)`;
+}
+
 // Create / edit an estimate. Same line entry as a sale invoice, but nothing is
-// taken out of stock — stock is only shown so the quote is realistic.
+// taken out of stock — and products that are out of stock, short, or not in
+// the stock list at all can still be quoted. They are flagged here and again
+// when the estimate is converted to an invoice.
 export default function EstimateForm({ existing }: { existing?: EstimateDto }) {
   const router = useRouter();
   const [parties, setParties] = useState<Party[]>([]);
@@ -125,6 +155,23 @@ export default function EstimateForm({ existing }: { existing?: EstimateDto }) {
     const it = items.find((x) => x.id === itemId);
     if (!it || it.isService) return null;
     return Number(it.stockQty);
+  }
+
+  const issues = lines.map((l) => stockIssueOf(l, l.itemId ? stockOf(l.itemId) : null));
+  const issueCount = issues.filter(Boolean).length;
+
+  // Quote a product that isn't in the stock list: a free-text line.
+  function addCustomLine() {
+    setLines((prev) => {
+      // Reuse a trailing untouched line instead of leaving it empty.
+      const last = prev[prev.length - 1];
+      const base = last && !last.itemId && !last.description ? prev.slice(0, -1) : prev;
+      return [...base, { ...blankLine }];
+    });
+    setTimeout(() => {
+      const inputs = document.querySelectorAll<HTMLInputElement>("input[data-desc]");
+      inputs[inputs.length - 1]?.focus();
+    }, 0);
   }
 
   const netRate = (l: Line) => round2(l.rate / (taxInclusive ? 1 + l.taxRate / 100 : 1));
@@ -195,7 +242,8 @@ export default function EstimateForm({ existing }: { existing?: EstimateDto }) {
 
       <div className="rounded-lg bg-blue-50 px-3 py-2 text-sm text-blue-800">
         An estimate is only a quotation — stock is <b>not</b> reduced and nothing goes to the
-        ledger. When the customer confirms, use <b>Convert to Invoice</b>.
+        ledger. You can quote products that are <b>out of stock</b> or <b>not in your stock
+        list</b>; they are highlighted when you <b>Convert to Invoice</b>.
       </div>
 
       <div className="card grid grid-cols-1 gap-4 md:grid-cols-4">
@@ -279,8 +327,18 @@ export default function EstimateForm({ existing }: { existing?: EstimateDto }) {
             <tbody className="divide-y divide-gray-100">
               {lines.map((l, i) => {
                 const stock = l.itemId ? stockOf(l.itemId) : null;
+                const issue = issues[i];
                 return (
-                  <tr key={i}>
+                  <tr
+                    key={i}
+                    className={
+                      issue?.kind === "custom"
+                        ? "bg-amber-50/60"
+                        : issue
+                        ? "bg-red-50/60"
+                        : undefined
+                    }
+                  >
                     <td className="table-td">
                       <div className="mb-1">
                         <ItemPicker
@@ -300,10 +358,22 @@ export default function EstimateForm({ existing }: { existing?: EstimateDto }) {
                       </div>
                       <input
                         className="input"
-                        placeholder="Description"
+                        data-desc
+                        placeholder={l.itemId ? "Description" : "Product name (not in stock list)"}
                         value={l.description}
                         onChange={(e) => updateLine(i, { description: e.target.value })}
                       />
+                      {issue && (
+                        <span
+                          className={`mt-1 inline-block rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                            issue.kind === "custom"
+                              ? "bg-amber-100 text-amber-800"
+                              : "bg-red-100 text-red-700"
+                          }`}
+                        >
+                          ⚠ {stockIssueLabel(issue)}
+                        </span>
+                      )}
                     </td>
                     <td className="table-td">
                       <input
@@ -360,13 +430,23 @@ export default function EstimateForm({ existing }: { existing?: EstimateDto }) {
           </table>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-gray-200 p-3">
-          <button
-            type="button"
-            onClick={() => setLines([...lines, { ...blankLine }])}
-            className="btn-secondary"
-          >
-            + Add Line
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setLines([...lines, { ...blankLine }])}
+              className="btn-secondary"
+            >
+              + Add Line
+            </button>
+            <button
+              type="button"
+              onClick={addCustomLine}
+              className="btn-secondary"
+              title="Quote a product you don't have in stock or in your product list"
+            >
+              + Add product not in stock
+            </button>
+          </div>
           <label className="flex cursor-pointer items-center gap-2 rounded-lg bg-amber-50 px-3 py-2 text-sm font-semibold text-amber-800 ring-1 ring-amber-200">
             <input
               type="checkbox"
@@ -378,6 +458,14 @@ export default function EstimateForm({ existing }: { existing?: EstimateDto }) {
           </label>
         </div>
       </div>
+
+      {issueCount > 0 && (
+        <div className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800 ring-1 ring-amber-200">
+          {issueCount} product{issueCount > 1 ? "s" : ""} on this estimate{" "}
+          {issueCount > 1 ? "are" : "is"} not in stock. You can still save and send the quote —
+          they will be highlighted when you convert it to an invoice.
+        </div>
+      )}
 
       <div className="flex flex-col gap-6 md:flex-row md:justify-between">
         <div className="card flex-1">
