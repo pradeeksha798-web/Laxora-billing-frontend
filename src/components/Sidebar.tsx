@@ -18,6 +18,7 @@ const nav = [
   { href: "/parties", label: "Customers & Suppliers", icon: "👥" },
   { href: "/payments", label: "Payments", icon: "💰" },
   { href: "/ledgers", label: "Ledgers", icon: "📒" },
+  { href: "/daily-closing", label: "Daily Closing", icon: "📅" },
   { href: "/expenses", label: "Expenses", icon: "💸" },
   { href: "/gst", label: "GST Filing", icon: "🧮" },
   { href: "/settings", label: "Settings", icon: "⚙️" },

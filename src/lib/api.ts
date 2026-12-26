@@ -78,3 +78,26 @@ export async function api<T = any>(path: string, opts: Options = {}): Promise<T>
   }
   return data as T;
 }
+
+// Saves a file the API generates (e.g. an Excel report). It needs the login
+// header, so a plain link will not do.
+export async function downloadFile(path: string, filename: string): Promise<void> {
+  const headers: Record<string, string> = {};
+  const token = getToken();
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+  const biz = getBusinessId();
+  if (biz) headers["x-business-id"] = biz;
+  const res = await fetch(`${API_URL}${path}`, { headers });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new ApiError(res.status, data.error || "Download failed");
+  }
+  const url = URL.createObjectURL(await res.blob());
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
