@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { api, getBusinessId } from "@/lib/api";
 import { formatMoney, formatDate } from "@/lib/format";
+import CashInHand from "@/components/CashInHand";
 import WorkClock from "@/components/WorkClock";
 import TrendChart from "@/components/TrendChart";
 import CashFlowChart, { MonthlySummary } from "@/components/CashFlowChart";
@@ -310,6 +311,9 @@ export default function DashboardPage() {
           the pending SQL) to see live figures here.
         </div>
       )}
+
+      {/* ===== Cash in the drawer right now ===== */}
+      <CashInHand />
 
       {/* ===== Period selector: month / quarter / financial year ===== */}
       <div className="flex flex-wrap items-center justify-end gap-2">

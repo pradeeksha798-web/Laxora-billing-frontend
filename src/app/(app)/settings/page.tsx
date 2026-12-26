@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { api, ApiError } from "@/lib/api";
 import PageHeader from "@/components/PageHeader";
 
@@ -12,7 +13,6 @@ type Business = {
   email?: string;
   address?: string;
   logoUrl?: string;
-  openingCash?: string;
   openingBank?: string;
   saleInvoicePrefix?: string | null;
   nextSaleNo?: number;
@@ -100,7 +100,6 @@ export default function SettingsPage() {
         email: r.business.email || "",
         address: r.business.address || "",
         logoUrl: r.business.logoUrl || "",
-        openingCash: Number(r.business.openingCash ?? 0),
         openingBank: Number(r.business.openingBank ?? 0),
         saleInvoicePrefix: r.business.saleInvoicePrefix ?? "",
         nextSaleNo: Number(r.business.nextSaleNo ?? 1),
@@ -158,7 +157,6 @@ export default function SettingsPage() {
         method: "PUT",
         body: {
           ...profile,
-          openingCash: Number(form.openingCash) || 0,
           openingBank: Number(form.openingBank) || 0,
         },
       });
@@ -206,22 +204,12 @@ export default function SettingsPage() {
           <input className="input" value={form.logoUrl} onChange={set("logoUrl")} />
         </div>
         <div className="rounded-lg border border-gray-200 p-4">
-          <p className="mb-1 text-sm font-semibold">Opening balances (cash book starting point)</p>
+          <p className="mb-1 text-sm font-semibold">Opening bank balance (cash book starting point)</p>
           <p className="mb-3 text-xs text-gray-400">
-            Enter the cash in the shop and the money in the bank when you start using Laxora.
-            The daily cash book builds on these.
+            The money in the bank when you start using Laxora. Opening cash is entered on the{" "}
+            <Link href="/cash-balance" className="text-brand hover:underline">Cash Balance</Link> page.
           </p>
           <div className="grid grid-cols-2 gap-4">
-            <div>
-              <label className="label">Opening cash in shop</label>
-              <input
-                type="number"
-                step="0.01"
-                className="input"
-                value={form.openingCash}
-                onChange={set("openingCash")}
-              />
-            </div>
             <div>
               <label className="label">Opening bank balance</label>
               <input
