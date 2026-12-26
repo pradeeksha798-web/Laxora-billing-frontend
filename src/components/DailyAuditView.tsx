@@ -6,9 +6,10 @@ import { api, downloadFile } from "@/lib/api";
 import { formatMoney } from "@/lib/format";
 import PageHeader from "@/components/PageHeader";
 
-// Daily closing report: bills closed each day, how each was paid, and every
-// movement of money, with an Excel download. The same file is used in the shop
-// app and the admin panel; the backend works out every figure.
+// Daily closing sheet: the cash account and the bank account from opening to
+// closing, their entries with a running balance, the receipts and the bills
+// closed, with an Excel download. The same file is used in the shop app and the
+// admin panel; the backend works out every figure.
 
 const MODES = ["CASH", "BANK", "UPI", "CARD", "CHEQUE", "OTHER"] as const;
 type Mode = (typeof MODES)[number];
@@ -58,23 +59,44 @@ type Txn = {
   out: number;
   transfer: number;
 };
+type Account = {
+  opening: number | null;
+  received: number;
+  transferIn: number;
+  paidOut: number;
+  expenses: number;
+  transferOut: number;
+  correction: number;
+  closing: number | null;
+  entries: {
+    txnId: string | null;
+    date: string;
+    in: number;
+    out: number;
+    balance: number | null;
+  }[];
+};
 type Audit = {
   shop: string;
   from: string;
   to: string;
   days: Day[];
   totals: Totals;
+  cash: Account;
+  bank: Account;
+  cashCountedFrom: string | null;
+  bankOpeningSet: boolean;
   closedBills: ClosedBill[];
   transactions: Txn[];
 };
-type View = "days" | "bills" | "receipts" | "all";
+type View = "cash" | "bank" | "receipts" | "bills" | "days";
 
 const kindLabel: Record<Txn["kind"], string> = {
   RECEIPT: "Received",
   PAYMENT: "Paid out",
   EXPENSE: "Expense",
-  DEPOSIT: "Cash → Bank",
-  WITHDRAWAL: "Bank → Cash",
+  DEPOSIT: "Deposited to bank",
+  WITHDRAWAL: "Drawn from bank",
 };
 
 // Calendar days in Indian time, the way the report groups them.
@@ -113,14 +135,17 @@ function billsText(t: Txn): string {
 export default function DailyAuditView({
   endpoint,
   billHref,
+  setupLinks = false,
 }: {
   // API path of the report, without the query string.
   endpoint: string;
   billHref: (invoiceId: string) => string;
+  // Shop app only: link to the pages where the opening balances are entered.
+  setupLinks?: boolean;
 }) {
   const [from, setFrom] = useState(istDay());
   const [to, setTo] = useState(istDay());
-  const [view, setView] = useState<View>("bills");
+  const [view, setView] = useState<View>("cash");
   const [data, setData] = useState<Audit | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -137,7 +162,10 @@ export default function DailyAuditView({
     setError("");
     setData(null);
     api<Audit>(`${endpoint}?${query}`)
-      .then((r) => current && setData(r))
+      .then((r) => {
+        if (!r.cash || !r.bank) throw new Error("This page needs the latest backend. Deploy the backend, then reload.");
+        if (current) setData(r);
+      })
       .catch((e) => current && setError(e instanceof Error ? e.message : "Could not load the report"))
       .finally(() => current && setLoading(false));
     return () => {
@@ -169,11 +197,12 @@ export default function DailyAuditView({
   ];
 
   const receipts = data?.transactions.filter((t) => t.kind === "RECEIPT") ?? [];
-  const tabs: [View, string][] = [
-    ["bills", `Closed bills (${data?.closedBills.length ?? 0})`],
-    ["receipts", `Payments received (${receipts.length})`],
-    ["all", `All transactions (${data?.transactions.length ?? 0})`],
-    ["days", "Day by day"],
+  const tabs: [View, string, number | null][] = [
+    ["cash", "Cash book", data?.cash.entries.length ?? 0],
+    ["bank", "Bank book", data?.bank.entries.length ?? 0],
+    ["receipts", "Payments received", receipts.length],
+    ["bills", "Closed bills", data?.closedBills.length ?? 0],
+    ["days", "Day by day", null],
   ];
   // Cash is always shown; other modes only when they were used.
   const usedModes = MODES.filter((m) => m === "CASH" || data?.totals.received[m]);
@@ -231,53 +260,92 @@ export default function DailyAuditView({
 
       {data && !rangeError && (
         <>
-          <div className="mb-6 grid grid-cols-1 gap-4 md:grid-cols-3">
-            <div className="card">
-              <p className="text-sm text-gray-500">Bills closed</p>
-              <p className="mt-1 text-2xl font-bold">{data.totals.closedCount}</p>
-              <p className="text-sm text-gray-500">worth {formatMoney(data.totals.closedValue)}</p>
-            </div>
-            <div className="card">
-              <p className="text-sm text-gray-500">Payments received</p>
-              <p className="mt-1 text-2xl font-bold text-green-700">{formatMoney(data.totals.receivedTotal)}</p>
-              <p className="text-sm text-gray-500">
-                {usedModes.map((m) => `${modeLabel[m]} ${formatMoney(data.totals.received[m])}`).join(" · ")}
-              </p>
-            </div>
-            <div className="card">
-              <p className="text-sm text-gray-500">Money paid out</p>
-              <p className="mt-1 text-2xl font-bold text-red-600">
-                {formatMoney(data.totals.paidOut + data.totals.expenses)}
-              </p>
-              <p className="text-sm text-gray-500">
-                Payments {formatMoney(data.totals.paidOut)} · Expenses {formatMoney(data.totals.expenses)}
-              </p>
-            </div>
+          <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
+            <h2 className="text-lg font-bold text-slate-800">
+              {data.shop} · {from === to ? dayText(from) : `${dayText(from)} to ${dayText(to)}`}
+            </h2>
+            <p className="text-sm text-slate-500">
+              Received <b className="text-slate-800">{formatMoney(data.totals.receivedTotal)}</b> · Paid out{" "}
+              <b className="text-slate-800">{formatMoney(data.totals.paidOut + data.totals.expenses)}</b> ·{" "}
+              <b className="text-slate-800">{data.totals.closedCount}</b>{" "}
+              {data.totals.closedCount === 1 ? "bill" : "bills"} closed, worth{" "}
+              <b className="text-slate-800">{formatMoney(data.totals.closedValue)}</b>
+            </p>
           </div>
 
-          <div className="mb-3 flex flex-wrap gap-2">
-            {tabs.map(([v, label]) => (
+          <div className="mb-8 grid grid-cols-1 items-stretch gap-4 lg:grid-cols-2">
+            <AccountCard
+              title="Cash account"
+              subtitle="Notes in the shop drawer"
+              account={data.cash}
+              received={[["Cash received", data.totals.received.CASH]]}
+              transferInLabel="Drawn from bank"
+              transferOutLabel="Deposited to bank"
+              note={
+                data.cashCountedFrom === null ? (
+                  <>
+                    Opening cash has not been entered, so the balance cannot be shown.
+                    {setupLinks && <SetupLink href="/cash-balance">Enter opening cash</SetupLink>}
+                  </>
+                ) : data.cash.opening === null && data.cashCountedFrom <= to ? (
+                  <>Cash is counted from {dayText(data.cashCountedFrom)}; earlier entries have no balance.</>
+                ) : data.cash.opening === null ? (
+                  <>Cash is counted from {dayText(data.cashCountedFrom)}, after this period.</>
+                ) : null
+              }
+            />
+            <AccountCard
+              title="Bank account"
+              subtitle="UPI, card, cheque and bank transfer"
+              account={data.bank}
+              received={MODES.filter((m) => m !== "CASH" && (m === "UPI" || m === "BANK" || data.totals.received[m])).map(
+                (m) => [m === "BANK" ? "Bank transfer received" : `${modeLabel[m]} received`, data.totals.received[m]]
+              )}
+              transferInLabel="Cash deposited"
+              transferOutLabel="Drawn as cash"
+              note={
+                data.bankOpeningSet ? null : (
+                  <>
+                    No opening bank balance has been entered, so this starts from zero.
+                    {setupLinks && <SetupLink href="/settings">Enter it in Settings</SetupLink>}
+                  </>
+                )
+              }
+            />
+          </div>
+
+          <div className="flex gap-1 overflow-x-auto border-b border-slate-200" role="tablist">
+            {tabs.map(([v, label, count]) => (
               <button
                 key={v}
+                role="tab"
+                aria-selected={view === v}
                 onClick={() => setView(v)}
-                className={`rounded-lg px-3 py-1.5 text-sm font-medium ${
-                  view === v ? "bg-brand text-white" : "bg-gray-100 text-gray-600 hover:bg-gray-200"
+                className={`-mb-px whitespace-nowrap border-b-2 px-4 py-2.5 text-sm font-semibold ${
+                  view === v
+                    ? "border-brand text-brand"
+                    : "border-transparent text-slate-500 hover:text-slate-800"
                 }`}
               >
                 {label}
+                {count !== null && <span className="ml-1.5 font-normal text-slate-400">{count}</span>}
               </button>
             ))}
           </div>
 
           {view === "bills" && (
-            <p className="mb-3 text-sm text-gray-500">
+            <p className="mt-3 text-sm text-gray-500">
               Sale bills whose balance became zero in this period. “How it was paid” lists every
               payment on the bill, including any taken on earlier days.
             </p>
           )}
 
-          <div className="card overflow-x-auto p-0">
+          <div className="card mt-4 overflow-x-auto p-0">
             <table className="w-full">
+              {(view === "cash" || view === "bank") && (
+                <BookRows book={view} account={data[view]} transactions={data.transactions} />
+              )}
+
               {view === "bills" && (
                 <>
                   <thead className="bg-gray-50">
@@ -294,10 +362,7 @@ export default function DailyAuditView({
                     {data.closedBills.length === 0 && empty(6, "No bills were closed in this period.")}
                     {data.closedBills.map((b) => (
                       <tr key={b.invoiceId} className="align-top">
-                        <td className="table-td whitespace-nowrap">
-                          {dateText(b.closedAt)}
-                          <div className="text-xs text-gray-400">{timeText(b.closedAt)}</div>
-                        </td>
+                        <WhenCell iso={b.closedAt} />
                         <td className="table-td whitespace-nowrap">
                           <Link href={billHref(b.invoiceId)} className="font-semibold text-brand hover:underline">
                             {b.invoiceNumber}
@@ -335,44 +400,38 @@ export default function DailyAuditView({
                 </>
               )}
 
-              {(view === "receipts" || view === "all") && (
+              {view === "receipts" && (
                 <>
                   <thead className="bg-gray-50">
                     <tr>
                       <th className="table-th">Date</th>
-                      {view === "all" && <th className="table-th">Type</th>}
-                      <th className="table-th">{view === "all" ? "Party" : "Received from"}</th>
-                      <th className="table-th">Bill</th>
+                      <th className="table-th">Received from</th>
+                      <th className="table-th">Against bill</th>
                       <th className="table-th">Mode</th>
                       <th className="table-th">Details</th>
-                      <th className="table-th text-right">{view === "all" ? "Money in" : "Amount"}</th>
-                      {view === "all" && <th className="table-th text-right">Money out</th>}
+                      <th className="table-th text-right">Amount</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100">
-                    {(view === "all" ? data.transactions : receipts).length === 0 &&
-                      empty(view === "all" ? 8 : 6, "Nothing recorded in this period.")}
-                    {(view === "all" ? data.transactions : receipts).map((t) => (
+                    {receipts.length === 0 && empty(6, "No payments were received in this period.")}
+                    {receipts.map((t) => (
                       <tr key={t.id} className="align-top">
-                        <td className="table-td whitespace-nowrap">
-                          {dateText(t.date)}
-                          <div className="text-xs text-gray-400">{timeText(t.date)}</div>
-                        </td>
-                        {view === "all" && <td className="table-td whitespace-nowrap">{kindLabel[t.kind]}</td>}
-                        <td className="table-td">{t.party ?? "—"}</td>
+                        <WhenCell iso={t.date} />
+                        <td className="table-td font-medium">{t.party ?? "—"}</td>
                         <td className="table-td">{billsText(t) || "—"}</td>
-                        <td className="table-td">{t.transfer ? "—" : modeLabel[t.mode]}</td>
+                        <td className="table-td">{modeLabel[t.mode]}</td>
                         <td className="table-td text-gray-500">
-                          {[t.transfer ? `${formatMoney(t.transfer)} moved` : t.purpose, t.notes]
-                            .filter(Boolean)
-                            .join(" · ") || "—"}
+                          {[t.purpose, t.notes].filter(Boolean).join(" · ") || "—"}
                         </td>
-                        <td className="table-td text-right font-semibold text-green-700">{money(t.in)}</td>
-                        {view === "all" && (
-                          <td className="table-td text-right font-semibold text-red-600">{money(t.out)}</td>
-                        )}
+                        <td className="table-td text-right font-semibold text-green-700">{formatMoney(t.in)}</td>
                       </tr>
                     ))}
+                    {receipts.length > 0 && (
+                      <tr className="bg-gray-50 font-semibold">
+                        <td className="table-td" colSpan={5}>Total received</td>
+                        <td className="table-td text-right">{formatMoney(data.totals.receivedTotal)}</td>
+                      </tr>
+                    )}
                   </tbody>
                 </>
               )}
@@ -416,5 +475,169 @@ export default function DailyAuditView({
         </>
       )}
     </div>
+  );
+}
+
+function WhenCell({ iso }: { iso: string }) {
+  return (
+    <td className="table-td whitespace-nowrap">
+      {dateText(iso)}
+      <div className="text-xs text-gray-400">{timeText(iso)}</div>
+    </td>
+  );
+}
+
+function SetupLink({ href, children }: { href: string; children: React.ReactNode }) {
+  return (
+    <Link href={href} className="ml-1 font-semibold text-brand hover:underline">
+      {children}
+    </Link>
+  );
+}
+
+// One account written as a statement: opening, money in, money out, closing.
+function AccountCard({
+  title,
+  subtitle,
+  account: a,
+  received,
+  transferInLabel,
+  transferOutLabel,
+  note,
+}: {
+  title: string;
+  subtitle: string;
+  account: Account;
+  received: [string, number][];
+  transferInLabel: string;
+  transferOutLabel: string;
+  note: React.ReactNode;
+}) {
+  const lines: [string, number, "+" | "−"][] = [
+    ...received.map(([label, n]): [string, number, "+"] => [label, n, "+"]),
+    [transferInLabel, a.transferIn, "+"],
+    ["Paid to suppliers & others", a.paidOut, "−"],
+    ["Expenses", a.expenses, "−"],
+    [transferOutLabel, a.transferOut, "−"],
+  ];
+  if (a.correction)
+    lines.push(["Opening cash corrected", Math.abs(a.correction), a.correction > 0 ? "+" : "−"]);
+  return (
+    <section className="card flex flex-col p-0">
+      <header className="border-b border-slate-100 px-5 py-4">
+        <h3 className="font-bold text-slate-800">{title}</h3>
+        <p className="text-xs text-slate-500">{subtitle}</p>
+      </header>
+      <dl className="flex-1 space-y-2.5 px-5 py-4 text-sm">
+        <div className="flex justify-between font-semibold text-slate-800">
+          <dt>Opening balance</dt>
+          <dd className="tabular-nums">{a.opening === null ? "—" : formatMoney(a.opening)}</dd>
+        </div>
+        {lines.map(([label, n, sign]) => (
+          <div key={label} className="flex justify-between">
+            <dt className="text-slate-500">{label}</dt>
+            <dd
+              className={`tabular-nums ${
+                !n ? "text-slate-400" : sign === "+" ? "text-green-700" : "text-red-600"
+              }`}
+            >
+              {n ? `${sign}${formatMoney(n)}` : "—"}
+            </dd>
+          </div>
+        ))}
+      </dl>
+      <footer className="rounded-b-2xl border-t border-slate-200 bg-slate-50 px-5 py-4">
+        <div className="flex items-baseline justify-between">
+          <span className="font-bold text-slate-800">Closing balance</span>
+          <span
+            className={`text-2xl font-extrabold tabular-nums tracking-tight ${
+              (a.closing ?? 0) < 0 ? "text-red-600" : "text-slate-900"
+            }`}
+          >
+            {a.closing === null ? "—" : formatMoney(a.closing)}
+          </span>
+        </div>
+        {note && <p className="mt-1 text-xs text-slate-500">{note}</p>}
+      </footer>
+    </section>
+  );
+}
+
+// The cash or bank book: every entry in time order with the balance after it.
+function BookRows({
+  book,
+  account: a,
+  transactions,
+}: {
+  book: "cash" | "bank";
+  account: Account;
+  transactions: Txn[];
+}) {
+  const byId = new Map(transactions.map((t) => [t.id, t]));
+  const bank = book === "bank";
+  const lead = bank ? 5 : 4;
+  const balance = (n: number | null) => (n === null ? "—" : formatMoney(n));
+  const total = (key: "in" | "out") => a.entries.reduce((sum, e) => sum + e[key], 0);
+  return (
+    <>
+      <thead className="bg-gray-50">
+        <tr>
+          <th className="table-th">Date</th>
+          <th className="table-th">Particulars</th>
+          <th className="table-th">Bill</th>
+          <th className="table-th">Type</th>
+          {bank && <th className="table-th">Mode</th>}
+          <th className="table-th text-right">In</th>
+          <th className="table-th text-right">Out</th>
+          <th className="table-th text-right">Balance</th>
+        </tr>
+      </thead>
+      <tbody className="divide-y divide-gray-100 tabular-nums">
+        <tr className="bg-gray-50/60 font-semibold">
+          <td className="table-td" colSpan={lead + 2}>Opening balance</td>
+          <td className="table-td text-right">{balance(a.opening)}</td>
+        </tr>
+        {a.entries.map((e, i) => {
+          const t = e.txnId ? byId.get(e.txnId) : undefined;
+          if (!t)
+            return (
+              <tr key={`opening-${i}`} className="bg-amber-50/60">
+                <td className="table-td whitespace-nowrap">{dateText(e.date)}</td>
+                <td className="table-td font-medium" colSpan={lead + 1}>Opening cash entered by the shop</td>
+                <td className="table-td text-right font-semibold">{balance(e.balance)}</td>
+              </tr>
+            );
+          const details = [t.transfer ? null : t.purpose, t.notes].filter(Boolean).join(" · ");
+          return (
+            <tr key={t.id} className="align-top">
+              <WhenCell iso={t.date} />
+              <td className="table-td">
+                <div className="font-medium">{t.party ?? (details || (t.kind === "DEPOSIT" ? "Shop cash to bank" : t.kind === "WITHDRAWAL" ? "Bank to shop cash" : "—"))}</div>
+                {t.party && details && <div className="text-xs text-gray-500">{details}</div>}
+              </td>
+              <td className="table-td">{billsText(t) || "—"}</td>
+              <td className="table-td whitespace-nowrap">{kindLabel[t.kind]}</td>
+              {bank && <td className="table-td">{t.transfer ? "—" : modeLabel[t.mode]}</td>}
+              <td className="table-td text-right text-green-700">{money(e.in)}</td>
+              <td className="table-td text-right text-red-600">{money(e.out)}</td>
+              <td className="table-td text-right font-semibold">{balance(e.balance)}</td>
+            </tr>
+          );
+        })}
+        {a.entries.length === 0 && (
+          <tr>
+            <td className="table-td text-gray-400" colSpan={lead + 3}>
+              No {book} entries in this period.
+            </td>
+          </tr>
+        )}
+        <tr className="bg-gray-50 font-bold">
+          <td className="table-td" colSpan={lead}>Closing balance</td>
+          <td className="table-td text-right">{money(total("in"))}</td>
+          <td className="table-td text-right">{money(total("out"))}</td>
+          <td className="table-td text-right">{balance(a.closing)}</td>
+        </tr>
+      </tbody>
+    </>
   );
 }
