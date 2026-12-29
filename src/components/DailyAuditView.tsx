@@ -6,9 +6,9 @@ import { api, downloadFile } from "@/lib/api";
 import { formatMoney } from "@/lib/format";
 import PageHeader from "@/components/PageHeader";
 
-// Daily closing sheet: the cash account and the bank account from opening to
-// closing, their entries with a running balance, the receipts and the bills
-// closed, with an Excel download. The same file is used in the shop app and the
+// Daily closing sheet: what was collected less commission, returns and expenses,
+// the cash and bank accounts from opening to closing, their entries with a
+// running balance, the receipts and the bills closed, with an Excel download. The same file is used in the shop app and the
 // admin panel; the backend works out every figure.
 
 const MODES = ["CASH", "BANK", "UPI", "CARD", "CHEQUE", "OTHER"] as const;
@@ -28,8 +28,11 @@ type Totals = {
   closedValue: number;
   received: ByMode;
   receivedTotal: number;
-  paidOut: number;
+  commission: number;
+  returns: number;
   expenses: number;
+  netCollection: number;
+  paidOut: number;
 };
 type Day = Totals & { day: string };
 type ClosedBill = {
@@ -43,6 +46,9 @@ type ClosedBill = {
   charges: number;
   receivedTotal: number;
   refunded: number;
+  commission: number;
+  expenses: number;
+  net: number;
   payments: { date: string; mode: Mode; amount: number }[];
 };
 type Txn = {
@@ -63,8 +69,10 @@ type Account = {
   opening: number | null;
   received: number;
   transferIn: number;
-  paidOut: number;
+  commission: number;
+  returns: number;
   expenses: number;
+  paidOut: number;
   transferOut: number;
   correction: number;
   closing: number | null;
@@ -76,6 +84,19 @@ type Account = {
     balance: number | null;
   }[];
 };
+// `paid` left the cash or bank; `adjusted` only came off the customer's bill.
+type Deduction = {
+  id: string;
+  date: string;
+  group: "COMMISSION" | "RETURN" | "EXPENSE";
+  label: string;
+  party: string | null;
+  bill: string | null;
+  notes: string | null;
+  mode: Mode | null;
+  paid: number;
+  adjusted: number;
+};
 type Audit = {
   shop: string;
   from: string;
@@ -86,10 +107,12 @@ type Audit = {
   bank: Account;
   cashCountedFrom: string | null;
   bankOpeningSet: boolean;
+  adjusted: { returns: number; charges: number };
+  deductions: Deduction[];
   closedBills: ClosedBill[];
   transactions: Txn[];
 };
-type View = "cash" | "bank" | "receipts" | "bills" | "days";
+type View = "cash" | "bank" | "receipts" | "deductions" | "bills" | "days";
 
 const kindLabel: Record<Txn["kind"], string> = {
   RECEIPT: "Received",
@@ -122,6 +145,15 @@ const timeText = (iso: string) =>
     minute: "2-digit",
     timeZone: "Asia/Kolkata",
   });
+// Commission and refunds are named as such, not as a plain expense or payment.
+const typeText = (t: Txn) =>
+  /commission/i.test(t.purpose ?? "")
+    ? "Commission"
+    : t.purpose === "Sales Return Refund"
+    ? "Return refund"
+    : t.purpose === "Expense"
+    ? "Expense"
+    : kindLabel[t.kind];
 const money = (n: number) => (n ? formatMoney(n) : "—");
 
 function billsText(t: Txn): string {
@@ -163,7 +195,7 @@ export default function DailyAuditView({
     setData(null);
     api<Audit>(`${endpoint}?${query}`)
       .then((r) => {
-        if (!r.cash || !r.bank) throw new Error("This page needs the latest backend. Deploy the backend, then reload.");
+        if (!r.cash || !r.bank || !r.deductions) throw new Error("This page needs the latest backend. Deploy the backend, then reload.");
         if (current) setData(r);
       })
       .catch((e) => current && setError(e instanceof Error ? e.message : "Could not load the report"))
@@ -201,6 +233,7 @@ export default function DailyAuditView({
     ["cash", "Cash book", data?.cash.entries.length ?? 0],
     ["bank", "Bank book", data?.bank.entries.length ?? 0],
     ["receipts", "Payments received", receipts.length],
+    ["deductions", "Commission, returns & expenses", data?.deductions.length ?? 0],
     ["bills", "Closed bills", data?.closedBills.length ?? 0],
     ["days", "Day by day", null],
   ];
@@ -261,58 +294,43 @@ export default function DailyAuditView({
       {data && !rangeError && (
         <>
           <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
-            <h2 className="text-lg font-bold text-slate-800">
-              {data.shop} · {from === to ? dayText(from) : `${dayText(from)} to ${dayText(to)}`}
-            </h2>
-            <p className="text-sm text-slate-500">
-              Received <b className="text-slate-800">{formatMoney(data.totals.receivedTotal)}</b> · Paid out{" "}
-              <b className="text-slate-800">{formatMoney(data.totals.paidOut + data.totals.expenses)}</b> ·{" "}
-              <b className="text-slate-800">{data.totals.closedCount}</b>{" "}
-              {data.totals.closedCount === 1 ? "bill" : "bills"} closed, worth{" "}
-              <b className="text-slate-800">{formatMoney(data.totals.closedValue)}</b>
+            <h2 className="text-lg font-bold text-slate-800">{data.shop}</h2>
+            <p className="text-sm font-medium text-slate-500">
+              {from === to ? dayText(from) : `${dayText(from)} to ${dayText(to)}`}
             </p>
           </div>
 
-          <div className="mb-8 grid grid-cols-1 items-stretch gap-4 lg:grid-cols-2">
-            <AccountCard
-              title="Cash account"
-              subtitle="Notes in the shop drawer"
-              account={data.cash}
-              received={[["Cash received", data.totals.received.CASH]]}
-              transferInLabel="Drawn from bank"
-              transferOutLabel="Deposited to bank"
-              note={
-                data.cashCountedFrom === null ? (
-                  <>
-                    Opening cash has not been entered, so the balance cannot be shown.
-                    {setupLinks && <SetupLink href="/cash-balance">Enter opening cash</SetupLink>}
-                  </>
-                ) : data.cash.opening === null && data.cashCountedFrom <= to ? (
-                  <>Cash is counted from {dayText(data.cashCountedFrom)}; earlier entries have no balance.</>
-                ) : data.cash.opening === null ? (
-                  <>Cash is counted from {dayText(data.cashCountedFrom)}, after this period.</>
-                ) : null
-              }
-            />
-            <AccountCard
-              title="Bank account"
-              subtitle="UPI, card, cheque and bank transfer"
-              account={data.bank}
-              received={MODES.filter((m) => m !== "CASH" && (m === "UPI" || m === "BANK" || data.totals.received[m])).map(
-                (m) => [m === "BANK" ? "Bank transfer received" : `${modeLabel[m]} received`, data.totals.received[m]]
-              )}
-              transferInLabel="Cash deposited"
-              transferOutLabel="Drawn as cash"
-              note={
-                data.bankOpeningSet ? null : (
-                  <>
-                    No opening bank balance has been entered, so this starts from zero.
-                    {setupLinks && <SetupLink href="/settings">Enter it in Settings</SetupLink>}
-                  </>
-                )
-              }
-            />
-          </div>
+          <NetCollection data={data} />
+
+          <Statement
+            data={data}
+            cashNote={
+              data.cashCountedFrom === null ? (
+                <>
+                  Opening cash has not been entered, so the cash balance cannot be shown.
+                  {setupLinks && <SetupLink href="/cash-balance">Enter opening cash</SetupLink>}
+                </>
+              ) : data.cash.opening === null && data.cashCountedFrom <= to ? (
+                <>Cash is counted from {dayText(data.cashCountedFrom)}; earlier entries have no balance.</>
+              ) : data.cash.opening === null ? (
+                <>Cash is counted from {dayText(data.cashCountedFrom)}, after this period.</>
+              ) : null
+            }
+            bankNote={
+              !data.bankOpeningSet ? (
+                <>
+                  No opening bank balance has been entered, so the bank starts from zero.
+                  {setupLinks && <SetupLink href="/settings">Enter it in Settings</SetupLink>}
+                </>
+              ) : (data.bank.closing ?? 0) < 0 ? (
+                <>
+                  The bank balance is below zero: more has been recorded as paid from the bank than received
+                  into it. Check the opening bank balance and any missing bank receipts.
+                  {setupLinks && <SetupLink href="/settings">Open Settings</SetupLink>}
+                </>
+              ) : null
+            }
+          />
 
           <div className="flex gap-1 overflow-x-auto border-b border-slate-200" role="tablist">
             {tabs.map(([v, label, count]) => (
@@ -346,6 +364,8 @@ export default function DailyAuditView({
                 <BookRows book={view} account={data[view]} transactions={data.transactions} />
               )}
 
+              {view === "deductions" && <DeductionRows rows={data.deductions} />}
+
               {view === "bills" && (
                 <>
                   <thead className="bg-gray-50">
@@ -355,11 +375,13 @@ export default function DailyAuditView({
                       <th className="table-th">Customer</th>
                       <th className="table-th text-right">Bill value</th>
                       <th className="table-th text-right">Received</th>
+                      <th className="table-th text-right">Given from bill</th>
+                      <th className="table-th text-right">Net</th>
                       <th className="table-th">How it was paid</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100">
-                    {data.closedBills.length === 0 && empty(6, "No bills were closed in this period.")}
+                    {data.closedBills.length === 0 && empty(8, "No bills were closed in this period.")}
                     {data.closedBills.map((b) => (
                       <tr key={b.invoiceId} className="align-top">
                         <WhenCell iso={b.closedAt} />
@@ -370,7 +392,7 @@ export default function DailyAuditView({
                           <div className="text-xs text-gray-400">dated {dateText(b.invoiceDate)}</div>
                         </td>
                         <td className="table-td">{b.party}</td>
-                        <td className="table-td text-right">
+                        <td className="table-td whitespace-nowrap text-right">
                           {formatMoney(b.total)}
                           {b.returned > 0 && (
                             <div className="text-xs text-gray-400">Returned {formatMoney(b.returned)}</div>
@@ -381,10 +403,21 @@ export default function DailyAuditView({
                         </td>
                         <td className="table-td text-right font-semibold text-green-700">
                           {formatMoney(b.receivedTotal)}
-                          {b.refunded > 0 && (
-                            <div className="text-xs font-normal text-red-600">Refunded {formatMoney(b.refunded)}</div>
+                        </td>
+                        <td className="table-td whitespace-nowrap text-right">
+                          {!b.commission && !b.refunded && !b.expenses && <span className="text-slate-300">—</span>}
+                          {(
+                            [["Commission", b.commission], ["Return refund", b.refunded], ["Expenses", b.expenses]] as const
+                          ).map(([label, n]) =>
+                            n ? (
+                              <div key={label}>
+                                <span className="text-xs text-gray-400">{label}</span>{" "}
+                                <span className="text-red-600">−{formatMoney(n)}</span>
+                              </div>
+                            ) : null
                           )}
                         </td>
+                        <td className="table-td text-right font-semibold">{formatMoney(b.net)}</td>
                         <td className="table-td whitespace-nowrap">
                           {b.payments.length === 0 && <span className="text-gray-400">No payment</span>}
                           {b.payments.map((p, i) => (
@@ -447,12 +480,15 @@ export default function DailyAuditView({
                         <th key={m} className="table-th text-right">{modeLabel[m]}</th>
                       ))}
                       <th className="table-th text-right">Total received</th>
-                      <th className="table-th text-right">Paid out</th>
-                      <th className="table-th text-right">Expenses</th>
+                      <th className="table-th text-right">Commission</th>
+                      <th className="table-th text-right">Returns</th>
+                      <th className="table-th text-right">Other expenses</th>
+                      <th className="table-th text-right">Net collection</th>
+                      <th className="table-th text-right">Suppliers & others</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100">
-                    {data.days.length === 0 && empty(6 + usedModes.length, "Nothing recorded in this period.")}
+                    {data.days.length === 0 && empty(9 + usedModes.length, "Nothing recorded in this period.")}
                     {data.days.length > 0 &&
                       [...data.days, { ...data.totals, day: "" }].map((d) => (
                         <tr key={d.day || "total"} className={d.day ? "" : "bg-gray-50 font-semibold"}>
@@ -463,8 +499,11 @@ export default function DailyAuditView({
                             <td key={m} className="table-td text-right">{money(d.received[m])}</td>
                           ))}
                           <td className="table-td text-right font-semibold text-green-700">{money(d.receivedTotal)}</td>
-                          <td className="table-td text-right text-red-600">{money(d.paidOut)}</td>
-                          <td className="table-td text-right text-red-600">{money(d.expenses)}</td>
+                          <Amount n={d.commission} out />
+                          <Amount n={d.returns} out />
+                          <Amount n={d.expenses} out />
+                          <td className="table-td text-right font-semibold">{formatMoney(d.netCollection)}</td>
+                          <Amount n={d.paidOut} out />
                         </tr>
                       ))}
                   </tbody>
@@ -495,71 +534,210 @@ function SetupLink({ href, children }: { href: string; children: React.ReactNode
   );
 }
 
-// One account written as a statement: opening, money in, money out, closing.
-function AccountCard({
-  title,
-  subtitle,
-  account: a,
-  received,
-  transferInLabel,
-  transferOutLabel,
-  note,
-}: {
-  title: string;
-  subtitle: string;
-  account: Account;
-  received: [string, number][];
-  transferInLabel: string;
-  transferOutLabel: string;
-  note: React.ReactNode;
-}) {
-  const lines: [string, number, "+" | "−"][] = [
-    ...received.map(([label, n]): [string, number, "+"] => [label, n, "+"]),
-    [transferInLabel, a.transferIn, "+"],
-    ["Paid to suppliers & others", a.paidOut, "−"],
-    ["Expenses", a.expenses, "−"],
-    [transferOutLabel, a.transferOut, "−"],
-  ];
-  if (a.correction)
-    lines.push(["Opening cash corrected", Math.abs(a.correction), a.correction > 0 ? "+" : "−"]);
+function Amount({ n, out = false }: { n: number; out?: boolean }) {
   return (
-    <section className="card flex flex-col p-0">
-      <header className="border-b border-slate-100 px-5 py-4">
-        <h3 className="font-bold text-slate-800">{title}</h3>
-        <p className="text-xs text-slate-500">{subtitle}</p>
-      </header>
-      <dl className="flex-1 space-y-2.5 px-5 py-4 text-sm">
-        <div className="flex justify-between font-semibold text-slate-800">
-          <dt>Opening balance</dt>
-          <dd className="tabular-nums">{a.opening === null ? "—" : formatMoney(a.opening)}</dd>
+    <td className={`table-td text-right ${!n ? "text-slate-300" : out ? "text-red-600" : "text-green-700"}`}>
+      {money(n)}
+    </td>
+  );
+}
+
+// Received, less commission, returns and expenses, is what the shop kept.
+function NetCollection({ data }: { data: Audit }) {
+  const t = data.totals;
+  const less: [string, number][] = [
+    ["Commission", t.commission],
+    ["Returns refunded", t.returns],
+    ["Other expenses", t.expenses],
+  ];
+  const adjusted = [
+    data.adjusted.returns > 0 && `returns ${formatMoney(data.adjusted.returns)}`,
+    data.adjusted.charges > 0 && `charges ${formatMoney(data.adjusted.charges)}`,
+  ].filter(Boolean);
+  return (
+    <section className="card mb-4 overflow-hidden p-0" aria-label="Net collection">
+      <dl className="grid grid-cols-2 gap-px bg-slate-100 lg:grid-cols-5">
+        <div className="col-span-2 bg-white px-5 py-4 lg:col-span-1">
+          <dt className="text-xs font-medium text-slate-500">Payments received</dt>
+          <dd className="mt-1 text-lg font-bold tabular-nums text-slate-900">{formatMoney(t.receivedTotal)}</dd>
         </div>
-        {lines.map(([label, n, sign]) => (
-          <div key={label} className="flex justify-between">
-            <dt className="text-slate-500">{label}</dt>
-            <dd
-              className={`tabular-nums ${
-                !n ? "text-slate-400" : sign === "+" ? "text-green-700" : "text-red-600"
-              }`}
-            >
-              {n ? `${sign}${formatMoney(n)}` : "—"}
+        {less.map(([label, n], i) => (
+          <div key={label} className={`bg-white px-5 py-4 ${i === 2 ? "col-span-2 lg:col-span-1" : ""}`}>
+            <dt className="text-xs font-medium text-slate-500">Less: {label}</dt>
+            <dd className={`mt-1 text-lg font-bold tabular-nums ${n ? "text-red-600" : "text-slate-300"}`}>
+              {n ? `−${formatMoney(n)}` : formatMoney(0)}
             </dd>
           </div>
         ))}
-      </dl>
-      <footer className="rounded-b-2xl border-t border-slate-200 bg-slate-50 px-5 py-4">
-        <div className="flex items-baseline justify-between">
-          <span className="font-bold text-slate-800">Closing balance</span>
-          <span
-            className={`text-2xl font-extrabold tabular-nums tracking-tight ${
-              (a.closing ?? 0) < 0 ? "text-red-600" : "text-slate-900"
-            }`}
-          >
-            {a.closing === null ? "—" : formatMoney(a.closing)}
-          </span>
+        <div className="col-span-2 bg-slate-900 px-5 py-4 lg:col-span-1">
+          <dt className="text-xs font-medium text-slate-300">Net collection</dt>
+          <dd className="mt-1 text-xl font-extrabold tabular-nums text-white">{formatMoney(t.netCollection)}</dd>
         </div>
-        {note && <p className="mt-1 text-xs text-slate-500">{note}</p>}
-      </footer>
+      </dl>
+      <p className="border-t border-slate-100 px-5 py-2.5 text-xs text-slate-500">
+        {t.closedCount} {t.closedCount === 1 ? "bill" : "bills"} closed, worth {formatMoney(t.closedValue)}.
+        {adjusted.length > 0 &&
+          ` Taken off customers’ bills without any money moving: ${adjusted.join(", ")} (not deducted again here).`}
+      </p>
     </section>
+  );
+}
+
+// Cash and bank side by side, from opening to closing balance.
+function Statement({
+  data,
+  cashNote,
+  bankNote,
+}: {
+  data: Audit;
+  cashNote: React.ReactNode;
+  bankNote: React.ReactNode;
+}) {
+  const { cash, bank, totals } = data;
+  const sum = (a: number | null, b: number | null) => (a === null || b === null ? null : a + b);
+  type Row = [label: string, cash: number, bank: number];
+  const moneyIn: Row[] = [
+    ...MODES.filter((m) => m === "CASH" || totals.received[m]).map((m): Row => [
+      m === "BANK" ? "Bank transfer received" : `${modeLabel[m]} received`,
+      m === "CASH" ? totals.received.CASH : 0,
+      m === "CASH" ? 0 : totals.received[m],
+    ]),
+  ];
+  const deducted: Row[] = [
+    ["Commission", -cash.commission, -bank.commission],
+    ["Returns refunded", -cash.returns, -bank.returns],
+    ["Other expenses", -cash.expenses, -bank.expenses],
+  ];
+  const others: Row[] = [["Paid to suppliers & others", -cash.paidOut, -bank.paidOut]];
+  if (cash.transferOut || bank.transferIn) others.push(["Cash deposited to bank", -cash.transferOut, bank.transferIn]);
+  if (cash.transferIn || bank.transferOut) others.push(["Cash drawn from bank", cash.transferIn, -bank.transferOut]);
+  if (cash.correction) others.push(["Opening cash corrected", cash.correction, 0]);
+
+  const cell = (n: number, key: string, small = false) => (
+    <td
+      key={key}
+      className={`px-4 py-2 text-right ${small ? "hidden sm:table-cell" : ""} ${
+        !n ? "text-slate-300" : n > 0 ? "text-green-700" : "text-red-600"
+      }`}
+    >
+      {n ? `${n > 0 ? "+" : "−"}${formatMoney(Math.abs(n))}` : "—"}
+    </td>
+  );
+  const section = (title: string, rows: Row[]) => (
+    <>
+      <tr>
+        <th colSpan={4} scope="colgroup" className="px-5 pb-1 pt-4 text-left text-xs font-semibold text-slate-400">
+          {title}
+        </th>
+      </tr>
+      {rows.map(([label, c, b]) => (
+        <tr key={label}>
+          <th scope="row" className="px-5 py-2 text-left font-normal text-slate-600">{label}</th>
+          {cell(c, "c")}
+          {cell(b, "b")}
+          {cell(c + b, "t", true)}
+        </tr>
+      ))}
+    </>
+  );
+  const balance = (n: number | null, small = false) => (
+    <td className={`px-4 py-3 text-right ${small ? "hidden sm:table-cell" : ""} ${(n ?? 0) < 0 ? "text-red-600" : ""}`}>
+      {n === null ? "—" : n < 0 ? `−${formatMoney(-n)}` : formatMoney(n)}
+    </td>
+  );
+  return (
+    <section className="card mb-8 p-0">
+      <header className="border-b border-slate-100 px-5 py-4">
+        <h3 className="font-bold text-slate-800">Cash and bank statement</h3>
+      </header>
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm tabular-nums">
+          <thead>
+            <tr className="border-b border-slate-100 text-right text-slate-800">
+              <th className="px-5 py-3 text-left font-medium text-slate-400">Particulars</th>
+              <th className="px-4 py-3 font-semibold">Cash account</th>
+              <th className="px-4 py-3 font-semibold">Bank account</th>
+              <th className="hidden px-4 py-3 font-semibold sm:table-cell">Total</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr className="border-b border-slate-100 font-semibold text-slate-800">
+              <th scope="row" className="px-5 py-3 text-left font-semibold">Opening balance</th>
+              {balance(cash.opening)}
+              {balance(bank.opening)}
+              {balance(sum(cash.opening, bank.opening), true)}
+            </tr>
+            {section("Money received", moneyIn)}
+            {section("Less: commission, returns and expenses", deducted)}
+            {section("Suppliers and transfers", others)}
+            <tr aria-hidden="true"><td className="h-3" /></tr>
+          </tbody>
+          <tfoot>
+            <tr className="border-t-2 border-slate-200 bg-slate-50 text-base font-extrabold text-slate-900">
+              <th scope="row" className="px-5 py-3 text-left font-bold">Closing balance</th>
+              {balance(cash.closing)}
+              {balance(bank.closing)}
+              {balance(sum(cash.closing, bank.closing), true)}
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+      {(cashNote || bankNote) && (
+        <div className="space-y-1 rounded-b-2xl border-t border-amber-100 bg-amber-50 px-5 py-3 text-sm text-amber-900">
+          {cashNote && <p>{cashNote}</p>}
+          {bankNote && <p>{bankNote}</p>}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function DeductionRows({ rows }: { rows: Deduction[] }) {
+  const total = (key: "paid" | "adjusted") => rows.reduce((sum, d) => sum + d[key], 0);
+  return (
+    <>
+      <thead className="bg-gray-50">
+        <tr>
+          <th className="table-th">Date</th>
+          <th className="table-th">Type</th>
+          <th className="table-th">Party</th>
+          <th className="table-th">Bill</th>
+          <th className="table-th">Paid by</th>
+          <th className="table-th text-right">Paid out</th>
+          <th className="table-th text-right">Adjusted in bill</th>
+        </tr>
+      </thead>
+      <tbody className="divide-y divide-gray-100 tabular-nums">
+        {rows.length === 0 && (
+          <tr>
+            <td className="table-td text-gray-400" colSpan={7}>
+              No commission, returns or expenses in this period.
+            </td>
+          </tr>
+        )}
+        {rows.map((d) => (
+          <tr key={d.id} className="align-top">
+            <WhenCell iso={d.date} />
+            <td className="table-td">
+              <div className="font-medium">{d.label}</div>
+              {d.notes && <div className="text-xs text-gray-500">{d.notes}</div>}
+            </td>
+            <td className="table-td">{d.party ?? "—"}</td>
+            <td className="table-td whitespace-nowrap">{d.bill ?? "—"}</td>
+            <td className="table-td">{d.mode ? modeLabel[d.mode] : "Adjusted"}</td>
+            <Amount n={d.paid} out />
+            <td className={`table-td text-right ${d.adjusted ? "" : "text-slate-300"}`}>{money(d.adjusted)}</td>
+          </tr>
+        ))}
+        {rows.length > 0 && (
+          <tr className="bg-gray-50 font-bold">
+            <td className="table-td" colSpan={5}>Total</td>
+            <td className="table-td text-right">{money(total("paid"))}</td>
+            <td className="table-td text-right">{money(total("adjusted"))}</td>
+          </tr>
+        )}
+      </tbody>
+    </>
   );
 }
 
@@ -616,10 +794,10 @@ function BookRows({
                 {t.party && details && <div className="text-xs text-gray-500">{details}</div>}
               </td>
               <td className="table-td">{billsText(t) || "—"}</td>
-              <td className="table-td whitespace-nowrap">{kindLabel[t.kind]}</td>
+              <td className="table-td whitespace-nowrap">{typeText(t)}</td>
               {bank && <td className="table-td">{t.transfer ? "—" : modeLabel[t.mode]}</td>}
-              <td className="table-td text-right text-green-700">{money(e.in)}</td>
-              <td className="table-td text-right text-red-600">{money(e.out)}</td>
+              <Amount n={e.in} />
+              <Amount n={e.out} out />
               <td className="table-td text-right font-semibold">{balance(e.balance)}</td>
             </tr>
           );
